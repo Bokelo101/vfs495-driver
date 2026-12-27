@@ -3,8 +3,8 @@
  *
  * The sensor needs its setup commands and firmware patches replayed from a command data file
  * (see driver/tools/make-commands.py), then a Validity SSLv3 session keyed with the RSA key
- * from its flash. Finger detection: arm with a fresh image key, poll the finger state, collect
- * the encrypted swipe stream, abort. The stream is decoded and stitched in a worker thread.
+ * from its flash. Finger detection: arm with a fresh image key and the sensor's no-finger
+ * profile, collect the encrypted swipe stream, abort. The stream is decoded and stitched in a worker thread.
  * Protocol details are in the project README; the blocking equivalent is vfs495-proto.c.
  */
 #define FP_COMPONENT "vfs495"
@@ -24,6 +24,15 @@
 #define REARM_AFTER_MS    50000   /* HP arms for at most 60 s; re-arm before that */
 #define COLLECT_TICK_MS   10
 #define WAIT_TICK_MS      20      /* how often an armed sensor is checked for data */
+
+/* A no-finger reading this uneven was taken with a finger on the sensor: one VFS495 reads about
+ * 6 levels off without a finger, another 21, and that one 58-72 with a finger. It is repeated
+ * until the finger is gone, but not for longer than this, in case a sensor is that uneven. */
+#ifndef COVERED_OFFSET
+#define COVERED_OFFSET    40.0
+#endif
+#define COVERED_LIMIT_MS  5000
+#define COVERED_TICK_MS   50
 
 /* a debug message that also goes to the beta diagnostics (vfs495-diag.h), when they are on */
 #define note(self, ...) \
@@ -83,6 +92,14 @@ struct _FpiDeviceVfs495
   gint64          finger_time;
   guint8          image_key[32];
   guint8          image_iv[16];
+
+  /* the sensor without a finger, and the swipe being collected compared with it */
+  Vfs495Profile    profile;
+  gboolean         have_profile;
+  gboolean         covered;         /* a finger was on the sensor at the last reading */
+  gint64           arm_begin;
+  Vfs495Watch     *watch;
+  Vfs495WatchState watched;
 
   /* pending reads on the data endpoint (see VFS495_READ_LEN) */
   GCancellable   *read_cancel;
@@ -288,6 +305,31 @@ reply_ok (FpiDeviceVfs495 *self, FpiSsm *ssm)
   return FALSE;
 }
 
+/* After a command that takes a no-finger reading: keep its profile. A finger still on the sensor
+ * makes the reading far less even, so the most even reading of the session is the one to use. */
+static void
+take_profile (FpiDeviceVfs495 *self)
+{
+  Vfs495Profile p;
+
+  if (self->data->len != VFS495_READING_LEN)
+    return;
+  if (!vfs495_profile_from_reading (self->data->data, self->data->len, &p))
+    {
+      note_warn (self, "cannot decode the no-finger reading");
+      return;
+    }
+  if (self->have_profile && p.offset >= self->profile.offset)
+    {
+      note (self, "no-finger reading: %.1f levels off on average; keeping the one with %.1f", p.offset,
+            self->profile.offset);
+      return;
+    }
+  note (self, "no-finger reading: %.1f levels off on average", p.offset);
+  self->profile = p;
+  self->have_profile = TRUE;
+}
+
 /* next command of a phase from self->cmd_index on, or -1 */
 static gint
 next_command (FpiDeviceVfs495 *self, Vfs495Phase phase)
@@ -361,6 +403,7 @@ setup_handler (FpiSsm *ssm, FpDevice *dev)
       self->port_reset = FALSE;
       self->session_open = FALSE;
       self->captured = FALSE;
+      self->have_profile = FALSE;
       self->cmd_index = 0;
       vfs495_crypto_clear (&self->crypto);
       g_clear_pointer (&self->flash, g_byte_array_unref);
@@ -477,7 +520,10 @@ setup_handler (FpiSsm *ssm, FpDevice *dev)
 
     case SETUP_CONFIG_DONE:
       if (reply_ok (self, ssm))
-        fpi_ssm_jump_to_state (ssm, SETUP_CONFIG);
+        {
+          take_profile (self);
+          fpi_ssm_jump_to_state (ssm, SETUP_CONFIG);
+        }
       break;
     }
 }
@@ -648,9 +694,10 @@ process_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *
   record->assemble_ms = (g_get_monotonic_time () - start) / 1000.0;
   verdict = vfs495_swipe_verdict (res->pixels, &info);
   fp_dbg ("swipe of %d lines (%u sequence gaps): %s; region %d lines, %d rows, fast %.0f%%, still %.0f%%, "
-          "coverage %.0f%%%s%s", n, decoded.gaps,
+          "coverage %.0f%%%s%s%s", n, decoded.gaps,
           vfs495_swipe_verdict_name (verdict), info.region_lines, info.rows, 100 * info.fast,
-          100 * info.still_fraction, 100 * info.coverage, error ? "; " : "", error ? error->message : "");
+          100 * info.still_fraction, 100 * info.coverage, info.backward ? ", backwards" : "",
+          error ? "; " : "", error ? error->message : "");
   record->verdict = vfs495_swipe_verdict_name (verdict);
   record->error = error ? error->message : NULL;
   record->lines = n;
@@ -774,6 +821,8 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
 
     case CAP_ARM_BEGIN:
       self->cmd_index = 0;
+      self->covered = FALSE;
+      self->arm_begin = now;
       fpi_ssm_next_state (ssm);
       break;
 
@@ -792,6 +841,23 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
           fpi_ssm_jump_to_state (ssm, CAP_READ_START);
           return;
         }
+      if (command (self, i)->phase == VFS495_PHASE_ARM && self->have_profile && !self->deactivating &&
+          !self->suspending && now - self->arm_begin < (gint64) COVERED_LIMIT_MS * 1000)
+        {
+          gboolean covered = self->profile.offset > COVERED_OFFSET;
+
+          /* once it is gone, one more reading: the finger may have been leaving during the last */
+          if (covered || self->covered)
+            {
+              if (covered && !self->covered)
+                note (self, "a finger is on the sensor: reading again until it is gone");
+              self->covered = covered;
+              self->captured = TRUE; /* the re-arm block takes the reading */
+              self->cmd_index = 0;
+              fpi_ssm_jump_to_state_delayed (ssm, CAP_ARM, COVERED_TICK_MS);
+              return;
+            }
+        }
       if (!(bytes = command_bytes (self, ssm, i, &len)))
         return;
       if (command (self, i)->phase == VFS495_PHASE_ARM)
@@ -808,6 +874,8 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
           /* the image stream is encrypted with key = field bytes 0-31, IV = bytes 32-47 */
           memcpy (bytes + off, self->image_key, 32);
           memcpy (bytes + off + 32, self->image_iv, 16);
+          if (self->have_profile && !vfs495_profile_set (&self->profile, bytes, len))
+            note_warn (self, "the arming command has no finger-detection field");
           run_session (ssm, self, bytes, len, command (self, i)->data_len);
           explicit_bzero (bytes, len);
         }
@@ -819,13 +887,20 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
 
     case CAP_ARM_DONE:
       if (reply_ok (self, ssm))
-        fpi_ssm_jump_to_state (ssm, CAP_ARM);
+        {
+          take_profile (self);
+          fpi_ssm_jump_to_state (ssm, CAP_ARM);
+        }
       break;
 
     case CAP_READ_START:
       self->captured = TRUE;
       self->arm_time = now;
       self->first_data = 0;
+      g_clear_pointer (&self->watch, vfs495_watch_free);
+      memset (&self->watched, 0, sizeof self->watched);
+      if (self->have_profile)
+        self->watch = vfs495_watch_new (self->image_key, self->image_iv, &self->profile);
       reader_start (self);
       note (self, "armed: waiting for a finger");
       fpi_ssm_next_state (ssm);
@@ -866,14 +941,30 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
 
     case CAP_COLLECT:
       /* A short read is not the end of a swipe: the sensor flushes a short packet whenever it
-       * pauses. The swipe has ended when the endpoint stays quiet (see VFS495_SWIPE_QUIET_MS). */
+       * pauses. The swipe has ended when the endpoint stays quiet (see VFS495_SWIPE_QUIET_MS), or
+       * when the sensor streams on although the finger has left. */
+      if (self->watch)
+        vfs495_watch_update (self->watch, self->stream->data, self->stream->len, &self->watched);
       if (self->read_error ||
           now - self->last_data >= (gint64) 1000 * (self->stream->len < VFS495_SWIPE_START_BYTES ?
-                                                    VFS495_SWIPE_QUIET_START_MS : VFS495_SWIPE_QUIET_MS) ||
-          now - self->finger_time >= (gint64) VFS495_SWIPE_LIMIT_MS * 1000)
-        fpi_ssm_next_state (ssm);
+                                                    VFS495_SWIPE_QUIET_START_MS : VFS495_SWIPE_QUIET_MS))
+        {
+          fpi_ssm_next_state (ssm);
+        }
+      else if (self->watched.lines - self->watched.last_finger >= VFS495_LIFTED_LINES)
+        {
+          note (self, "the finger has left but the sensor streams on: stopping it");
+          fpi_ssm_next_state (ssm);
+        }
+      else if (now - self->finger_time >= (gint64) VFS495_SWIPE_LIMIT_MS * 1000)
+        {
+          note (self, "swipe longer than %d s: stopping the sensor", VFS495_SWIPE_LIMIT_MS / 1000);
+          fpi_ssm_next_state (ssm);
+        }
       else
-        fpi_ssm_jump_to_state_delayed (ssm, CAP_COLLECT, COLLECT_TICK_MS);
+        {
+          fpi_ssm_jump_to_state_delayed (ssm, CAP_COLLECT, COLLECT_TICK_MS);
+        }
       break;
 
     case CAP_ABORT:
@@ -892,6 +983,10 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
             self->reply->len > 1 ? self->reply->data[1] : 0, self->reply->len > 0 ? self->reply->data[0] : 0,
             self->stream_len, self->first_data ? (self->last_data - self->first_data) / 1000.0 : 0.0,
             self->stream->len - self->stream_len);
+      if (self->watched.lines > 0)
+        note (self, "finger on lines %u-%u of %u; %.1f levels from the no-finger profile at most, %.1f at the end",
+              self->watched.first_finger, self->watched.last_finger, self->watched.lines, self->watched.peak,
+              self->watched.level);
       g_cancellable_cancel (self->read_cancel);
       if (self->pending == 0)
         fpi_ssm_next_state (ssm);
@@ -950,6 +1045,7 @@ capture_done (FpiSsm *ssm, FpDevice *dev, GError *error)
   self->loop_running = FALSE;
   self->capture_ssm = NULL;
   self->finger_reported = FALSE;
+  g_clear_pointer (&self->watch, vfs495_watch_free);
   g_clear_object (&self->read_cancel);
   g_clear_pointer (&self->stream, g_byte_array_unref);
 
@@ -1241,6 +1337,7 @@ fpi_device_vfs495_finalize (GObject *object)
   g_clear_pointer (&self->reply, g_byte_array_unref);
   g_clear_pointer (&self->data, g_byte_array_unref);
   g_clear_pointer (&self->stream, g_byte_array_unref);
+  g_clear_pointer (&self->watch, vfs495_watch_free);
   g_clear_object (&self->read_cancel);
   g_clear_error (&self->read_error);
   G_OBJECT_CLASS (fpi_device_vfs495_parent_class)->finalize (object);

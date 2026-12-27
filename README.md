@@ -9,6 +9,13 @@ Builds on the reverse engineering in
 [saifulmd0/vfs495-linux](https://github.com/saifulmd0/vfs495-linux) (MIT). The research
 scripts expect it as a sibling clone at `../vfs495-linux`; the driver does not.
 
+**This is a changed copy** of [Ahmad-b1995/vfs495-driver](https://github.com/Ahmad-b1995/vfs495-driver)
+0.6.0, changed in December 2026. The sensor is now told how it reads without a finger, so that a
+reader with an uneven sensor no longer sees a finger all the time (finding 29). And the stitcher
+measures the finger's speed in another way, so that slow, paused and backward swipes work as well
+(finding 3 under "Image quality"). The command below fetches the original: to install this copy,
+clone it instead and switch to this branch.
+
 ## Install
 
 Check that you have the reader: `lsusb | grep 138a:003f`. Tested on Ubuntu 25.10 and 26.04
@@ -72,9 +79,9 @@ clear prints of the same finger. Setup takes 6.7 s once; re-arming between swipe
 configuration programs) is built from HP's own driver download, SoftPaq sp84530, by a recipe
 that holds no HP data (`driver/recipe/`, see "Command data from HP's package"). Built that
 way, it matches the data recorded from HP's tool on this machine byte for byte. The package
-build downloads and verifies the SoftPaq itself. Whether other VFS495 units need other
-patches is unknown without a second sensor; the driver handles a sensor that lacks this one's
-cached patch signatures (finding 23).
+build downloads and verifies the SoftPaq itself. A second VFS495, in another laptop, works with
+the same data; it only had to be told how it reads without a finger (finding 29). The driver also
+handles a sensor that lacks this one's cached patch signatures (finding 23).
 
 **The libfprint driver works.** `driver/src/vfs495.c` is a libfprint TOD module: Ubuntu's own
 libfprint loads it, so no patched libfprint is needed. Through libfprint it opens the sensor in
@@ -228,10 +235,10 @@ Verified on an HP ZBook 17 G3, Ubuntu 25.10, sensor firmware 04.60.00.0104 Falco
     left from an earlier session, or after an error. Arming during a swipe does not capture
     it: with a finger swiping back and forth, the first data came 1.3 s after arming, so the
     sensor waits for a finger to arrive. Measured in fprintd, the reader was ready 0.53 s after
-    the claim instead of 1.38 s. Two more savings: the stitcher's lag search (250-300 ms of
-    about 340 ms) runs its 22 column offsets on all CPU cores and merges them in order, so the
-    images are byte-identical and stitching takes 0.15 s instead of 0.4 s; and fprintd runs with
-    `--no-timeout`, so unlocking does not wait about 0.3 s for it to start after 30 s idle.
+    the claim instead of 1.38 s. Two more savings: the stitcher looks for the finger in even rows,
+    not in every line, and needs one core and 0.26-0.45 s for real swipes of 2-3 s on a slower
+    dual-core laptop; and fprintd runs with `--no-timeout`, so unlocking does not wait about 0.3 s
+    for it to start after 30 s idle.
 27. **The lock screen's fingerprint attempt runs under `common-auth`.** GNOME starts both
     `gdm-password` (which includes `common-auth`, where Ubuntu's fprintd profile allows one
     try in 10 s) and `gdm-fingerprint` (3 tries); the password conversation claims the reader
@@ -246,6 +253,18 @@ Verified on an HP ZBook 17 G3, Ubuntu 25.10, sensor firmware 04.60.00.0104 Falco
     never carries devices across a suspend. From a systemd sleep hook the restart came while
     logind was still finishing the sleep, and fprintd could not take its sleep inhibitor
     (28 warnings in October); since 0.6.0 a unit ordered after the sleep targets restarts it.
+29. **The sensor has to be told how it reads without a finger.** After its nine 16-bit parameters
+    the arming command's type `0x0018` field has 320 bytes that are zero in every recording. They
+    are the place of a no-finger profile: for each byte of a frame, that column's level minus 128.
+    The sensor's finger detection compares its lines with it, so zero says that every column reads
+    128. That is nearly true of the sensor this driver was developed on (about 6 levels off). A
+    second VFS495 is 21 levels off on average and up to 80 in some columns, and saw a finger all
+    the time: a swipe began 2 ms after arming with nobody touching it, and did not end. The setup
+    already took a no-finger reading (21 lines, encrypted with an all-zero key) and threw it away.
+    The driver now makes the profile from it, as HP's `scsSensorSendGetFingerprint_V4` can, sends
+    it when arming, and compares the stream with it to see when the finger has left. The second
+    sensor then stays quiet until it is touched. A reading taken with a finger on the sensor is far
+    less even (58-72 levels off), so it is repeated until the finger is gone, for up to 5 s.
 
 ## Image quality (Phase 2, in progress)
 
@@ -272,6 +291,10 @@ protection ("Device disabled to prevent overheating"), which shows up as -1 scor
 pairs, so `research/quality/score_blocks.py` scores every pair of 5-image blocks in a fresh
 process.
 
+The table is from before the stitcher was rewritten (finding 3 below). The new one has not been
+scored on these recordings, which are private. On the second sensor all of 13 swipes were accepted,
+an enrolled finger matched 3 of 3 times and another finger 0 of 2.
+
 Findings:
 
 1. **The sensor has two sensing lines.** Columns 200–263 of each line are a shorter auxiliary
@@ -283,7 +306,10 @@ Findings:
 3. **Lags are reliable while the finger moves** (typical lag 25–60 lines). They are unreliable
    when the finger rests (every aux line matches the same frozen main line, giving a fake,
    steadily shrinking lag), at the very start and end of a swipe, and at lags of 1–5 lines
-   (crosstalk). A resting finger is detected directly: a line nearly repeats the line 20 earlier.
+   (crosstalk). The stitcher therefore takes a rough speed from how fast the main line's picture
+   changes, lays the lines out evenly by it, and looks for the lag there, in pixels of finger
+   instead of lines: a rest, a pause or a change of speed then makes no difference, a resting
+   finger matches nothing, and a swipe in the other direction shows as a better match backwards.
 4. **The matcher wants near-raw images.** Spatial filtering that looks cleaner to the eye (high
    pass, band pass, local contrast normalisation) sharply lowers match rates even on HP's own
    images. Output gets column offset and gain correction only; this change took our stitching
@@ -302,7 +328,7 @@ measurements the stitcher takes of the finger region, and reports a retry for ba
 |---|---|---|
 | finger resting | still >= 90% and < 10 trusted speed estimates | Remove your finger, and try swiping your finger again |
 | off centre | fewer than 60% of columns carry ridges | Your finger was not centered, try swiping your finger again |
-| too fast | >= 25% of confident lags below the trusted minimum | Swipe was too fast, try again |
+| too fast | >= 25% of the confirmed lines at over 1 pixel per line | Swipe was too fast, try again |
 | too short | under 100 lines, no usable motion, or under 185 rows | Swipe was too short, try again |
 
 The limits sit between 44 normal swipes (three fingers, six sessions: at most 15% fast, at least
@@ -310,11 +336,13 @@ The limits sit between 44 normal swipes (three fingers, six sessions: at most 15
 30% fast; off centre: at most 40% coverage; resting: 100% still, no motion), all judged
 correctly (`captures/diag/`). Rejecting them costs nothing: the bad swipes that still stitched to
 an image scored at most 36 against ten templates from another session, while the eight normal
-swipes of the same sitting scored 83-120.
+swipes of the same sitting scored 83-120. These too are measurements of the old stitcher; the new
+one's verdicts have been checked on simulated swipes and on 13 normal real ones.
 
 **A swipe ends after 80 ms of silence** (300 ms during its first 50 frames). The longest pause
 inside 19 measured swipes was 4 ms and in HP's recordings 21 ms; one early test swipe paused
-after its first 3 frames and resumed within 200 ms.
+after its first 3 frames and resumed within 200 ms. If the sensor streams on although the finger
+has left, the driver stops it after 0.6 s.
 
 **Enrollment takes 8 swipes** (libfprint's default for image devices is 5). Simulated with
 libfprint's matcher on 31 right-index swipes from five sessions (all 1640 pairs of 41 images
@@ -368,11 +396,12 @@ These are fingerprint scans: a bundle belongs only with whoever works on the dri
 
 `meson test -C build/driver` runs four kinds:
 
-- **unit** (`driver/tests/vfs495-unit.c`, 19 tests, no recorded data, runs in CI): the
+- **unit** (`driver/tests/vfs495-unit.c`, 26 tests, no recorded data, runs in CI): the
   stitcher on simulated swipes (`driver/tests/vfs495-sim.c`: a synthetic fingertip with
   irregular ridges swiped over the two sensing lines with the measured pixel levels, noise and
-  column pattern) for speed, scale, image fidelity and every verdict, a dead column, and
-  thread-independent output; the stream decoder round trip through AES and frames, with lost
+  column pattern) for speed, scale, image fidelity and every verdict, fingers that move slowly,
+  rest, pause or go backwards, an auxiliary line that is mostly stuck, a dead column, and
+  repeatable output; the no-finger profile and the watch for the finger leaving; the stream decoder round trip through AES and frames, with lost
   frames and junk; the command file parser against malformed files; the record layer, and the
   key exchange against an RSA key made in the test (the sensor's side decrypts the pre-master
   secret and verifies the host's Finished); signed patches; the diagnostics' on/off switch,
@@ -385,14 +414,14 @@ These are fingerprint scans: a bundle belongs only with whoever works on the dri
   byte for byte. The driver runs in libfprint's emulation mode (`FP_DEVICE_EMULATION=1`), where
   its random values (handshake randoms, RSA padding, image key) come from a fixed sequence, so
   the replayed session matches the recording. The recordings hold a fingerprint and stay in
-  `captures/umockdev/`; re-record after changing the command data or what the driver sends.
+  `captures/umockdev/`; re-record after changing the command data or what the driver sends. The
+  no-finger profile is such a change, and the rewritten stitcher gives other images than those in
+  `golden.txt`: where the private recordings are, both have to be made again.
 - **fuzz-corpus** replays of the fuzz corpus (see "Hardening").
 
-The simulator also showed a limit of the stitcher: it finds the finger from ridge energy
-against the last quarter of the stream, which is finger-free in real swipes (the sensor
-streams on for 1,000-3,000 lines after the finger leaves). A stream where the finger is still
-on the sensor in its last quarter gets a shortened print; one of the 57 recorded swipes is like
-that.
+The stitcher finds the finger by comparing with the last lines of the stream (at most 400),
+which are finger-free in real swipes: the sensor streams on for 1,000-3,000 lines after the
+finger leaves. A finger that is still on the sensor then counts for as long as it moved.
 
 ## Hardening
 
@@ -412,6 +441,8 @@ tests run under AddressSanitizer and UndefinedBehaviorSanitizer:
 - Under libFuzzer, UndefinedBehaviorSanitizer slows the stitcher about tenfold (2.8 s against
   0.26 s with AddressSanitizer alone, for 150 lines), so the stitcher is fuzzed with
   AddressSanitizer and its corpus replayed under both.
+- The stitcher's figures above are from before it was rewritten. The new one has had 216 junk
+  swipes of up to 9,000 lines under both sanitizers without a fault, but no long fuzzing run.
 
 ## Configuration programs
 
@@ -423,8 +454,9 @@ lists. Checked against HP's `validity-sensor` binary and across 12 recorded HP s
   `0x0007`, `0x000a`, `0x000c`–`0x0015`, `0x0017`, `0x001b`, `0x001d`. A driver can extract
   these from HP's package at install time, like the patch bodies.
 - **Computed by HP, identical in all 12 sessions (35 fields):** 25 register writes, the type
-  `0x0005` register masks and the 338-byte type `0x0018` finger-detection parameters. Whether
-  they differ between sensors is unknown without a second VFS495.
+  `0x0005` register masks and the 338-byte type `0x0018` finger-detection parameters. A second
+  VFS495 works with the same values, but needs its own no-finger profile in the type `0x0018`
+  field (finding 29).
 - **Computed per session (1 value):** the low byte of register `0x2014` in a type `0x0005`
   field repeated in 7 commands (`80`, `82`, `83`… across sessions), evidently a calibration
   result. Open captures that reuse one recorded value work.
@@ -457,7 +489,8 @@ every field of every program is verbatim from HP's binary except the 338-byte ty
 detection parameters, which are identical with and without calibration and across all 13
 recorded sessions. `scsSensorSendGetFingerprint_V4` builds that field in code: a type `0x18`,
 length `0x152` TLV holding about ten 16-bit motion parameters (values such as 10, 10, 150,
-30, 400, and `0x80c7` from the sensor-variant table), zero-padded to 338 bytes. HP's related
+30, 400, and `0x80c7` from the sensor-variant table), zero-padded to 338 bytes (the padding is the
+place of the no-finger profile, finding 29). HP's related
 settings are named `motionParam*`. A driver can build it from named constants. The open client runs this sequence with setup in 0.95 s.
 
 Uncalibrated captures match well (right index, 5 uncalibrated swipes vs each other and vs
@@ -504,7 +537,8 @@ may matter across temperature or sensor units.
   measurable difference). `driver/tools/make-commands.py` writes the command file the
   driver loads from a decrypted recording (it stays in `captures/`). `vfs495-tool capture
   captures/vfs495-commands.bin OUT 5 45` captures five swipes; `vfs495-tool assemble` stitches
-  saved scan lines. The C stitcher matches `assemble.py` to within one grey level.
+  saved scan lines. The C stitcher began as a port of `assemble.py` and now measures the
+  finger's speed in its own way (finding 3).
 - `driver/src/vfs495.c` is the libfprint driver, built as `build/driver/libfprint-tod-vfs495.so`.
   It reads the command file from `/usr/lib/vfs495-driver/commands.bin` (`$VFS495_COMMANDS`
   overrides). `driver/tools/fp-test.py` runs it through libfprint without installing it

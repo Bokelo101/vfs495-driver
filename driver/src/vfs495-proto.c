@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "vfs495-image.h"
 #include "vfs495-protocol.h"
 
 #define CMD_TIMEOUT_MS  3000
@@ -19,7 +20,24 @@ struct _Vfs495Session
   guint8                image_key[32];
   guint8                image_iv[16];
   GByteArray           *flash;         /* pre-session flash block: RSA key, patch signatures */
+  Vfs495Profile         profile;       /* the sensor without a finger: the most even reading */
+  gboolean              have_profile;
 };
+
+static void
+take_profile (Vfs495Session *s, const GByteArray *data)
+{
+  Vfs495Profile p;
+
+  if (!vfs495_profile_from_reading (data->data, data->len, &p))
+    return;
+  g_print ("   no-finger reading: %.1f levels off on average%s\n", p.offset,
+           s->have_profile && p.offset >= s->profile.offset ? " (not used)" : "");
+  if (s->have_profile && p.offset >= s->profile.offset)
+    return;
+  s->profile = p;
+  s->have_profile = TRUE;
+}
 
 Vfs495Session *
 vfs495_session_new (GUsbDevice *usb, const Vfs495Commands *cmds)
@@ -303,6 +321,7 @@ vfs495_session_open (Vfs495Session *s, GError **error)
 
   s->open = FALSE;
   s->captured = FALSE;
+  s->have_profile = FALSE;
   for (guint i = 0; i < s->cmds->commands->len; i++)
     {
       Vfs495Command *c = g_ptr_array_index (s->cmds->commands, i);
@@ -359,6 +378,7 @@ vfs495_session_open (Vfs495Session *s, GError **error)
             return FALSE;
           if (!read_setup_data (s, c->data_len, data, error))
             return FALSE;
+          take_profile (s, data);
           settle_after (p[0]);
         }
       if (timing && c->phase <= VFS495_PHASE_SETUP)
@@ -397,6 +417,12 @@ vfs495_session_arm (Vfs495Session *s, GError **error)
             }
           memcpy (payload + c->key_offset, s->image_key, 32);
           memcpy (payload + c->key_offset + 32, s->image_iv, 16);
+          /* VFS495_NO_PROFILE=1 arms with the recorded all-zero profile, for comparisons */
+          if (s->have_profile && !g_getenv ("VFS495_NO_PROFILE") && !vfs495_profile_set (&s->profile, payload, len))
+            {
+              g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "no finger-detection field to arm with");
+              return FALSE;
+            }
         }
       cmd = payload[0];
       reply = session_cmd (s, payload, len, CMD_TIMEOUT_MS, error);
@@ -405,6 +431,7 @@ vfs495_session_arm (Vfs495Session *s, GError **error)
         return FALSE;
       if (!read_setup_data (s, c->data_len, data, error))
         return FALSE;
+      take_profile (s, data);
     }
   s->captured = TRUE;
   return TRUE;
@@ -444,6 +471,9 @@ vfs495_session_wait_swipe (Vfs495Session *s, GCancellable *cancellable, GByteArr
   g_autofree char *gaps = NULL;
   /* VFS495_QUIET_MS overrides both windows, to measure pauses */
   const char *quiet_env = g_getenv ("VFS495_QUIET_MS");
+  g_autoptr(Vfs495Watch) watch = s->have_profile ? vfs495_watch_new (s->image_key, s->image_iv, &s->profile) : NULL;
+  Vfs495WatchState watched = { 0 };
+  const char *ended = "the sensor stopped";
   gboolean ok = TRUE;
 
   *stream = NULL;
@@ -485,7 +515,18 @@ vfs495_session_wait_swipe (Vfs495Session *s, GCancellable *cancellable, GByteArr
                (gint64) 1000 * (quiet_env ? (guint) atoi (quiet_env) :
                                 r->out->len < VFS495_SWIPE_START_BYTES ? VFS495_SWIPE_QUIET_START_MS :
                                 VFS495_SWIPE_QUIET_MS))
-        pump (5);
+        {
+          pump (5);
+          if (watch)
+            vfs495_watch_update (watch, r->out->data, r->out->len, &watched);
+          if (watched.lines - watched.last_finger >= VFS495_LIFTED_LINES)
+            {
+              ended = "stopped after the finger left";
+              break;
+            }
+        }
+      if (g_get_monotonic_time () >= end)
+        ended = "stopped at the time limit";
     }
   stream_len = r->out->len;
   r_short_reads = r->short_reads;
@@ -509,6 +550,9 @@ vfs495_session_wait_swipe (Vfs495Session *s, GCancellable *cancellable, GByteArr
   if (stream_len > 0)
     g_print ("   first data %" G_GINT64_FORMAT " ms after arming; pauses: longest %u ms; over 25 ms at frame:ms%s\n",
              first_ms, max_gap_ms, *gaps ? gaps : " none");
+  if (watched.lines > 0)
+    g_print ("   finger on lines %u-%u of %u, %.1f levels from the no-finger profile at most, %.1f at the end; %s\n",
+             watched.first_finger, watched.last_finger, watched.lines, watched.peak, watched.level, ended);
   g_byte_array_set_size (out, stream_len);
   if (out->len == 0 && g_cancellable_is_cancelled (cancellable))
     {

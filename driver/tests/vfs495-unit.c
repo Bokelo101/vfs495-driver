@@ -93,6 +93,54 @@ test_assemble_speed_change (void)
     }
 }
 
+/* the ways a finger moves in practice: each must give the whole print at the right scale */
+static void
+test_assemble_motion (void)
+{
+  struct
+  {
+    const char *name;
+    double      start, end;    /* speed in pixels per line */
+    int         rest, pause, stuck_aux;
+    gboolean    backward;
+  } cases[] = {
+    { "slow, 4 seconds", 0.05, 0.05, 0, 0, 0, FALSE },
+    { "rests 2 seconds, then a quick swipe", 0.4, 0.4, 6000, 0, 0, FALSE },
+    { "pauses halfway for 1 second", 0.2, 0.2, 0, 3000, 0, FALSE },
+    /* one VFS495 has 37 such columns */
+    { "most of the aux line stuck", 0.2, 0.2, 0, 0, 40, FALSE },
+    { "all of these", 0.08, 0.4, 3000, 1500, 40, FALSE },
+    { "backwards", 0.2, 0.4, 0, 0, 0, TRUE },
+    { "backwards, with a pause and a stuck aux line", 0.2, 0.2, 1000, 1000, 40, TRUE },
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
+    for (guint32 seed = 1; seed <= 2; seed++)
+      {
+        SimSwipe s = sim_swipe_default ();
+        Swiped r;
+
+        g_test_message ("%s", cases[i].name);
+        s.seed = seed;
+        s.speed_start = cases[i].start;
+        s.speed_end = cases[i].end;
+        s.rest_lines = cases[i].rest;
+        s.pause_lines = cases[i].pause;
+        s.stuck_aux = cases[i].stuck_aux;
+        s.backward = cases[i].backward;
+        s.noise = 9;
+        s.uneven = 60;
+        r = swipe (seed, &s);
+        g_assert_cmpint (r.verdict, ==, VFS495_SWIPE_OK);
+        g_assert_cmpint (r.info.backward, ==, cases[i].backward);
+        g_assert_cmpint (r.info.rows, >=, 480);
+        g_assert_cmpint (r.info.rows, <=, 640);
+        g_assert_cmpfloat (r.match.correlation, >=, 0.6);
+        g_assert_cmpfloat (fabs (r.match.scale - 1), <=, 0.1);
+        g_free (r.image);
+      }
+}
+
 static void
 test_assemble_verdicts (void)
 {
@@ -162,6 +210,25 @@ test_assemble_tiny (void)
 }
 
 static void
+test_assemble_no_finger (void)
+{
+  SimSwipe s = sim_swipe_default ();
+
+  s.travel = 0;
+  s.uneven = 60;
+  for (guint32 seed = 1; seed <= 4; seed++)
+    {
+      Swiped r;
+
+      s.seed = seed;
+      r = swipe (seed, &s);
+      g_assert_null (r.image);
+      g_assert_cmpint (r.info.region_lines, ==, 0);
+      g_assert_cmpint (r.verdict, ==, VFS495_SWIPE_TOO_SHORT);
+    }
+}
+
+static void
 test_assemble_dead_column (void)
 {
   SimSwipe s = sim_swipe_default ();
@@ -193,7 +260,7 @@ test_assemble_deterministic (void)
   Vfs495AssembleInfo ia, ib;
   int n;
 
-  /* the lag search runs on all cores; its result must not depend on their timing */
+  /* the same lines always give the same image */
   lines = sim_swipe_lines (f, &s, &n);
   a = vfs495_assemble (lines, n, &ia, NULL);
   b = vfs495_assemble (lines, n, &ib, NULL);
@@ -283,6 +350,228 @@ test_stream_wrong_key (void)
   decoded = vfs495_decode_stream (stream->data, stream->len - 7, other, image_iv, table, &m, &info, NULL);
   g_assert_cmpint (m, ==, 0);
   g_assert_cmpuint (info.frames, ==, 0);
+}
+
+/* ---- the sensor without a finger ----------------------------------------------------------- */
+
+/* an uneven sensor as measured on a second VFS495 (20 levels off on average), and a finger that
+ * rests before it moves */
+static SimSwipe
+uneven_swipe (void)
+{
+  SimSwipe s = sim_swipe_default ();
+
+  s.uneven = 50;
+  s.noise = 8;
+  s.rest_lines = 2500;
+  s.tail_lines = 2400;
+  return s;
+}
+
+static void
+test_profile_reading (void)
+{
+  g_autofree guint8 *lines = g_malloc (VFS495_READING_LINES * VFS495_LINE_WIDTH);
+  g_autoptr(GByteArray) reading = NULL;
+  SimSwipe s = uneven_swipe ();
+  guint16 table[VFS495_LINE_WIDTH];
+  Vfs495Profile profile, flat;
+  double offset = 0;
+
+  sim_descramble_table (table);
+  /* column c reads c - 4 .. c + 6 around its level, clipped to a byte; the average is c + 1 */
+  for (int t = 0; t < VFS495_READING_LINES; t++)
+    for (int c = 0; c < VFS495_LINE_WIDTH; c++)
+      lines[t * VFS495_LINE_WIDTH + c] = (guint8) (c < 10 ? 0 : c > 240 ? 255 : c + 1 + (t % 3 - 1) * 5);
+  reading = sim_reading (&s, table, lines);
+  g_assert_cmpuint (reading->len, ==, VFS495_READING_LEN);
+  g_assert_true (vfs495_profile_from_reading (reading->data, reading->len, &profile));
+  for (int i = 0; i < VFS495_FRAME_LEN; i++)
+    {
+      int c = i < VFS495_FRAME_HEADER ? -1 : table[i - VFS495_FRAME_HEADER];
+      int want = c < 0 ? 0 : c < 10 ? -128 : c > 240 ? 127 : c + 1 - 128;
+
+      g_assert_cmpint (profile.level[i], ==, want);
+      if (c >= 0 && c < VFS495_MAIN_WIDTH)
+        offset += ABS (want);
+    }
+  g_assert_cmpfloat_with_epsilon (profile.offset, offset / VFS495_MAIN_WIDTH, 1e-9);
+
+  /* not a no-finger reading: the wrong length, or not decodable with the zero key */
+  g_assert_false (vfs495_profile_from_reading (reading->data, reading->len - 16, &profile));
+  reading->data[5 * VFS495_FRAME_LEN] ^= 1;
+  g_assert_false (vfs495_profile_from_reading (reading->data, reading->len, &profile));
+
+  /* a finger on the sensor makes the reading much less even, on either kind of sensor */
+  for (int k = 0; k < 2; k++)
+    {
+      g_autoptr(SimFinger) f = sim_finger_new (5, 600);
+      g_autoptr(GByteArray) empty = NULL;
+      g_autoptr(GByteArray) covered = NULL;
+      g_autofree guint8 *finger = NULL;
+      int n;
+
+      s.uneven = k ? 50 : 0;
+      s.start_row = 200;
+      finger = sim_swipe_lines (f, &s, &n);
+      empty = sim_reading (&s, table, NULL);
+      covered = sim_reading (&s, table, finger);
+      g_assert_true (vfs495_profile_from_reading (empty->data, empty->len, &flat));
+      g_assert_true (vfs495_profile_from_reading (covered->data, covered->len, &profile));
+      g_test_message ("%s sensor: %.1f levels off without a finger, %.1f with one", k ? "uneven" : "flat",
+                      flat.offset, profile.offset);
+      g_assert_cmpfloat (profile.offset, >, 1.5 * flat.offset);
+    }
+}
+
+static void
+test_profile_set (void)
+{
+  /* 02, width 272, no line count; a table field, the detection field, a key field */
+  g_autoptr(GByteArray) arm = g_byte_array_new ();
+  g_autoptr(GByteArray) before = g_byte_array_new ();
+  const guint8 head[] = { 0x02, 0x10, 0x01, 0, 0, 0x02, 0, 4, 0, 0x18, 0, 0x52, 0x01, 0x18, 0, 0x52, 0x01 };
+  const guint8 key[] = { 0x06, 0, 2, 0, 0xaa, 0xbb };
+  Vfs495Profile profile = { 0 };
+  const guint at = 17 + 18;
+
+  /* the table field's data (18 00 52 01) looks like a detection field and must be left alone */
+  g_byte_array_append (arm, head, 5);
+  g_byte_array_append (arm, head + 5, 4);
+  g_byte_array_append (arm, head + 9, 4);
+  g_byte_array_append (arm, head + 13, 4);
+  g_byte_array_set_size (arm, 17 + 338);
+  memset (arm->data + 17, 0, 338);
+  memset (arm->data + 17, 0x5a, 18);
+  g_byte_array_append (arm, key, sizeof key);
+  g_byte_array_append (before, arm->data, arm->len);
+  for (int i = 0; i < VFS495_FRAME_LEN; i++)
+    profile.level[i] = (gint8) (i - 100);
+
+  g_assert_true (vfs495_profile_set (&profile, arm->data, arm->len));
+  for (guint i = 0; i < arm->len; i++)
+    g_assert_cmpuint (arm->data[i], ==, i >= at && i < at + VFS495_FRAME_LEN ? (guint8) (i - at - 100) :
+                                        before->data[i]);
+
+  /* cut short anywhere, it is refused and nothing is written past the end */
+  for (guint len = 0; len < 17 + 338; len++)
+    {
+      g_autofree guint8 *cut = g_memdup2 (before->data, len ? len : 1);
+
+      g_assert_false (vfs495_profile_set (&profile, cut, len));
+      g_assert_cmpmem (cut, len, before->data, len);
+    }
+}
+
+/* feeds a swipe as it would arrive and returns the end state; checks that the finger is never
+ * taken as gone while it is there */
+static Vfs495WatchState
+watch_swipe (const SimSwipe *s, const Vfs495Profile *use, int *left)
+{
+  g_autoptr(SimFinger) f = sim_finger_new (11, 600);
+  g_autoptr(GRand) r = g_rand_new_with_seed (3);
+  g_autoptr(GByteArray) plain = NULL;
+  g_autoptr(GByteArray) stream = NULL;
+  g_autoptr(GByteArray) reading = NULL;
+  g_autoptr(Vfs495Watch) w = NULL;
+  g_autofree guint8 *lines = NULL;
+  guint16 table[VFS495_LINE_WIDTH];
+  Vfs495Profile profile;
+  Vfs495WatchState state = { 0 };
+  int n;
+
+  sim_descramble_table (table);
+  lines = sim_swipe_lines (f, s, &n);
+  plain = sim_frames (lines, n, table, NULL, 0);
+  stream = sim_encrypt (plain, image_key, image_iv);
+  reading = sim_reading (s, table, NULL);
+  g_assert_true (vfs495_profile_from_reading (reading->data, reading->len, &profile));
+  w = vfs495_watch_new (image_key, image_iv, use ? use : &profile);
+  *left = n - s->tail_lines;
+  for (gsize len = 0; len < stream->len;)
+    {
+      len = MIN (stream->len, len + (gsize) g_rand_int_range (r, 1, 9000));
+      vfs495_watch_update (w, stream->data, len, &state);
+      if (state.lines <= (guint) *left)
+        g_assert_cmpuint (state.lines - state.last_finger, <, VFS495_LIFTED_LINES / 4);
+    }
+  g_assert_cmpuint (state.lines, ==, n);
+  g_test_message ("finger on lines %u-%u, left at %d of %u; %.1f levels at most, %.1f at the end", state.first_finger,
+                  state.last_finger, *left, state.lines, state.peak, state.level);
+  return state;
+}
+
+static void
+test_watch_lift (void)
+{
+  /* the uneven sensor; the flat one; a finger over less than half the width; a light touch at speed */
+  for (int k = 0; k < 4; k++)
+    {
+      SimSwipe s = uneven_swipe ();
+      Vfs495WatchState state;
+      int left;
+
+      if (k == 1)
+        {
+          s.uneven = 0;
+          s.noise = 4;
+        }
+      if (k == 2)
+        {
+          s.left = 110;
+          s.right = 190;
+        }
+      if (k == 3)
+        s.speed_start = s.speed_end = 0.9;
+      state = watch_swipe (&s, NULL, &left);
+      g_assert_cmpuint (state.first_finger, <, 200);
+      g_assert_cmpint (state.last_finger, <=, left + 32);
+      g_assert_cmpint (state.last_finger, >, left - VFS495_LIFTED_LINES / 4);
+      g_assert_cmpuint (state.lines - state.last_finger, >=, VFS495_LIFTED_LINES);
+    }
+}
+
+static void
+test_watch_no_finger (void)
+{
+  const Vfs495Profile flat = { 0 };
+  SimSwipe s = uneven_swipe ();
+  Vfs495WatchState state;
+  int left;
+
+  /* a stream that started without a finger */
+  s.travel = 0;
+  state = watch_swipe (&s, NULL, &left);
+  g_assert_cmpint (left, ==, 0);
+  g_assert_cmpuint (state.last_finger, ==, 0);
+
+  /* the same with the all-zero profile, as the driver used to arm: a finger that never leaves */
+  state = watch_swipe (&s, &flat, &left);
+  g_assert_cmpuint (state.first_finger, ==, 0);
+  g_assert_cmpuint (state.lines - state.last_finger, <, 32);
+}
+
+static void
+test_watch_wrong_key (void)
+{
+  g_autofree guint8 *lines = g_malloc0 (3000 * VFS495_LINE_WIDTH);
+  g_autoptr(GByteArray) plain = NULL;
+  g_autoptr(GByteArray) stream = NULL;
+  g_autoptr(Vfs495Watch) w = NULL;
+  const Vfs495Profile flat = { 0 };
+  const guint8 other[32] = { 0 };
+  guint16 table[VFS495_LINE_WIDTH];
+  Vfs495WatchState state;
+
+  /* no lines are recognised, so the driver falls back on its other ends of a swipe */
+  sim_descramble_table (table);
+  plain = sim_frames (lines, 3000, table, NULL, 0);
+  stream = sim_encrypt (plain, image_key, image_iv);
+  w = vfs495_watch_new (other, image_iv, &flat);
+  vfs495_watch_update (w, NULL, 0, &state);
+  g_assert_cmpuint (state.lines, ==, 0);
+  vfs495_watch_update (w, stream->data, stream->len, &state);
+  g_assert_cmpuint (state.lines - state.last_finger, <, VFS495_LIFTED_LINES);
 }
 
 /* ---- command file -------------------------------------------------------------------------- */
@@ -753,14 +1042,21 @@ main (int argc, char **argv)
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/assemble/normal", test_assemble_normal);
   g_test_add_func ("/assemble/speed-change", test_assemble_speed_change);
+  g_test_add_func ("/assemble/motion", test_assemble_motion);
   g_test_add_func ("/assemble/verdicts", test_assemble_verdicts);
   g_test_add_func ("/assemble/short", test_assemble_short);
   g_test_add_func ("/assemble/tiny", test_assemble_tiny);
+  g_test_add_func ("/assemble/no-finger", test_assemble_no_finger);
   g_test_add_func ("/assemble/dead-column", test_assemble_dead_column);
   g_test_add_func ("/assemble/deterministic", test_assemble_deterministic);
   g_test_add_func ("/stream/round-trip", test_stream_round_trip);
   g_test_add_func ("/stream/dropped-frames", test_stream_dropped_frames);
   g_test_add_func ("/stream/wrong-key", test_stream_wrong_key);
+  g_test_add_func ("/profile/reading", test_profile_reading);
+  g_test_add_func ("/profile/set", test_profile_set);
+  g_test_add_func ("/watch/lift", test_watch_lift);
+  g_test_add_func ("/watch/no-finger", test_watch_no_finger);
+  g_test_add_func ("/watch/wrong-key", test_watch_wrong_key);
   g_test_add_func ("/commands/parse", test_commands_parse);
   g_test_add_func ("/commands/malformed", test_commands_malformed);
   g_test_add_func ("/crypto/records", test_crypto_records);

@@ -42,10 +42,14 @@ typedef struct
   double  start_row;     /* finger row under the main line at the start */
   double  travel;        /* pixels of finger that pass the main line */
   int     rest_lines;    /* lines the finger rests before it moves */
+  int     pause_lines;   /* lines it rests halfway */
+  gboolean backward;     /* it moves the other way, over the main line first */
   int     tail_lines;    /* lines after the finger has left */
   int     left, right;   /* sensor columns the finger covers, [left, right) */
   int     dead_column;   /* a column stuck at 0, or -1 */
+  int     stuck_aux;     /* this many aux columns, from the first, are stuck at 0 or 255 */
   double  noise;         /* standard deviation of pixel noise */
+  double  uneven;        /* how far the no-finger level wanders from column to column (0: flat) */
 } SimSwipe;
 
 /* a normal swipe of a 600-row finger: 0.3 px per line over 560 pixels, centred, mild noise,
@@ -58,6 +62,12 @@ SimSwipe sim_swipe_default (void);
 guint8 *sim_swipe_lines (const SimFinger *finger,
                          const SimSwipe  *swipe,
                          int             *n_lines);
+
+/* the data of the no-finger reading in the setup, for the sensor of this swipe: 21 encrypted
+ * frames; finger lines (or NULL) replace the empty sensor's, as when a finger is on it */
+GByteArray *sim_reading (const SimSwipe *swipe,
+                         const guint16  *descramble,
+                         const guint8   *lines);
 
 /* a column table like the sensor's (README finding 25): sensor column i -> image column */
 void sim_descramble_table (guint16 table[VFS495_LINE_WIDTH]);

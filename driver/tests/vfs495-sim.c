@@ -141,29 +141,32 @@ sim_swipe_lines (const SimFinger *f, const SimSwipe *s, int *n_lines)
   double base[VFS495_LINE_WIDTH];
   const double y0 = s->start_row;
   double y = y0;
-  int tail = 0;
+  int tail = 0, paused = 0;
 
   for (int c = 0; c < VFS495_LINE_WIDTH; c++)
-    base[c] = 122 + 8 * gauss (r);
+    base[c] = 122 + 8 * gauss (r) + s->uneven * (sin (c / 9.0) + 0.6 * sin (c / 3.7 + 1)) / 1.6;
   for (int t = 0;; t++)
     {
       guint8 line[VFS495_LINE_WIDTH];
       gboolean gone = y - y0 >= s->travel;
+      double at = s->backward ? 2 * y0 + s->travel - y : y;
 
       if (gone && tail++ >= s->tail_lines)
         break;
       for (int c = 0; c < VFS495_MAIN_WIDTH; c++)
         line[c] = c == s->dead_column ? 0 : pixel (gone ? base[c] + s->noise * gauss (r) :
-                                                   sense (f, s, c, y, base[c]) + s->noise * gauss (r));
+                                                   sense (f, s, c, at, base[c]) + s->noise * gauss (r));
       for (int k = 0; k < VFS495_LINE_WIDTH - VFS495_MAIN_WIDTH; k++)
         {
           int c = VFS495_MAIN_WIDTH + k;
-          double v = gone ? base[c] : sense (f, s, SIM_AUX_OVER + k, y + SIM_LINE_DISTANCE, base[c]);
+          double v = gone ? base[c] : sense (f, s, SIM_AUX_OVER + k, at + SIM_LINE_DISTANCE, base[c]);
 
-          line[c] = pixel (255 - v + s->noise * gauss (r));
+          line[c] = k < s->stuck_aux ? (k % 2 ? 255 : 0) : pixel (255 - v + s->noise * gauss (r));
         }
       g_byte_array_append (out, line, VFS495_LINE_WIDTH);
-      if (t >= s->rest_lines && !gone)
+      if (y - y0 >= s->travel / 2 && paused < s->pause_lines)
+        paused++;
+      else if (t >= s->rest_lines && !gone)
         {
           double p = (y - y0) / s->travel;
 
@@ -216,6 +219,27 @@ sim_frames (const guint8 *lines, int n_lines, const guint16 *descramble, const i
   frame[3] = 0x14;
   g_byte_array_append (out, frame, FRAME);
   return out;
+}
+
+GByteArray *
+sim_reading (const SimSwipe *s, const guint16 *descramble, const guint8 *lines)
+{
+  static const guint8 zero[32];
+  SimSwipe empty = *s;
+  g_autofree guint8 *own = NULL;
+  g_autoptr(GByteArray) plain = NULL;
+  int n;
+
+  /* no travel: only the lines after the finger has left */
+  empty.travel = 0;
+  empty.tail_lines = VFS495_READING_LINES;
+  own = sim_swipe_lines (NULL, &empty, &n);
+  g_assert (n == VFS495_READING_LINES);
+  plain = sim_frames (lines ? lines : own, n, descramble, NULL, 0);
+  /* no separate status frame: the last line carries its mark */
+  g_byte_array_set_size (plain, VFS495_READING_LEN);
+  plain->data[(n - 1) * FRAME + 1] = 0x01;
+  return sim_encrypt (plain, zero, zero);
 }
 
 GByteArray *

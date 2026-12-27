@@ -4,8 +4,8 @@
  * Each 264-pixel line holds the main sensing line (columns 0-199) and a shorter auxiliary line
  * (columns 200-263, inverted polarity) that sits ahead of the main line in the swipe direction
  * over main columns ~68..131. A ridge reaches the main line `lag` lines after the aux line, so
- * the finger moves D / lag pixels per line. See research/quality/assemble.py for the reference
- * implementation this ports.
+ * the finger moves D / lag pixels per line. The finger may move at any speed, rest on the way or
+ * go the other way; vfs495-assemble.c describes how that is measured.
  */
 #pragma once
 
@@ -21,13 +21,14 @@ typedef struct
   int    rows;           /* output height */
   int    bad_columns;    /* repaired dead or hot columns */
   double still_fraction; /* share of finger lines where the finger rested */
+  gboolean backward;     /* the finger went over the main line before the aux line */
 
   /* measurements of the finger region, filled also when assembly fails */
   int    region_lines;   /* lines where the finger is on the sensor */
-  int    trusted;        /* lines with a trusted speed estimate */
-  double confident;      /* share of region lines with a confident lag */
-  double fast;           /* share of confident lags below the trusted minimum (too fast) */
-  double median_lag;     /* median trusted lag in lines (small: fast swipe) */
+  int    trusted;        /* lines whose place on the finger both sensing lines confirm */
+  double confident;      /* their share of the region's lines */
+  double fast;           /* share of them at over 1 pixel per line, a lag of 8 lines (too fast) */
+  double median_lag;     /* median lag in lines where the finger moved (small: fast swipe) */
   double coverage;       /* share of columns carrying ridges (low: finger off to a side) */
 } Vfs495AssembleInfo;
 
