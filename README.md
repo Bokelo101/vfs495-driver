@@ -14,7 +14,7 @@ scripts expect it as a sibling clone at `../vfs495-linux`; the driver does not.
 reader with an uneven sensor no longer sees a finger all the time (finding 29). And the stitcher
 measures the finger's speed in another way, so that slow, paused and backward swipes work as well
 (finding 3 under "Image quality"). The command below fetches the original: to install this copy,
-clone it instead and switch to this branch.
+clone `https://github.com/Bokelo101/vfs495-driver.git` instead.
 
 ## Install
 
